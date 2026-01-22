@@ -233,20 +233,20 @@ defmodule Raining.Droplets do
   def zone_to_geojson(_), do: nil
 
   defp get_feed_with_radar_check(latitude, longitude, time_window_hours) do
-    # Calculate search bounding box (2 degree radius ~ 220km)
-    bounds = calculate_search_bounds(latitude, longitude, radius: 1.0)
+    # Calculate search bounding box (4 degree diameter ~ 444km for weather system scale)
+    bounds = calculate_search_bounds(latitude, longitude, radius: 2.0)
 
     # Fetch current RainViewer radar timestamp
     case fetch_radar_timestamp() do
       {:ok, timestamp} ->
-        # Sample precipitation grid from RainViewer tiles (ensures perfect alignment)
-        case Weather.RadarTileSampler.sample_precipitation_grid(
+        # Extract precipitation boundaries using image-based edge detection
+        # Use zoom 7 for fewer tiles (~4-6 tiles for 4 degree box vs 56 at zoom 9)
+        case Weather.RadarTileSampler.extract_precipitation_boundary(
                elem(bounds, 0),
                elem(bounds, 1),
                elem(bounds, 2),
                elem(bounds, 3),
-               grid_step: 0.1,
-               zoom: 9,
+               zoom: 7,
                timestamp: timestamp
              ) do
           {:ok, precip_data} ->

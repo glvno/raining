@@ -9,6 +9,8 @@ defmodule Raining.Weather.RadarTileSampler do
 
   require Logger
 
+  alias Raining.Weather.TileContourExtractor
+
   @tile_size 256
   # Universal Blue (will be only option after Jan 2026)
   @color_scheme 2
@@ -72,6 +74,96 @@ defmodule Raining.Weather.RadarTileSampler do
            bounds: {min_lat, max_lat, min_lng, max_lng}
          }}
       end
+    end
+  end
+
+  @doc """
+  Extracts precipitation boundary points using image-based edge detection.
+
+  This is faster and more accurate than grid sampling because it:
+  - Downloads tiles in parallel
+  - Extracts only edge pixels (200-500 points vs 1,600 grid samples)
+  - Traces actual rain boundaries instead of sampling at intervals
+
+  ## Parameters
+    - `min_lat`: Minimum latitude of bounding box
+    - `max_lat`: Maximum latitude of bounding box
+    - `min_lng`: Minimum longitude of bounding box
+    - `max_lng`: Maximum longitude of bounding box
+    - `opts`: Options including:
+      - `:zoom` - Tile zoom level (default: 9)
+      - `:timestamp` - Unix timestamp for radar frame (required)
+
+  ## Returns
+    - `{:ok, %{points: [...], bounds: {...}}}` - Boundary points
+    - `{:error, reason}` - Error
+  """
+  def extract_precipitation_boundary(min_lat, max_lat, min_lng, max_lng, opts \\ []) do
+    zoom = Keyword.get(opts, :zoom, 9)
+    timestamp = Keyword.fetch!(opts, :timestamp)
+
+    # Get tiles covering the area
+    tiles = get_tiles_for_bounds(min_lat, max_lat, min_lng, max_lng, zoom)
+
+    Logger.debug("Extracting boundaries from #{length(tiles)} tiles at zoom #{zoom}")
+
+    # Download tiles and extract boundary points in parallel
+    boundary_points =
+      tiles
+      |> Task.async_stream(
+        fn {tile_x, tile_y} ->
+          tile_url = build_tile_url(tile_x, tile_y, zoom, timestamp)
+
+          case download_tile(tile_url) do
+            {:ok, binary} ->
+              TileContourExtractor.extract_boundary_points(binary, tile_x, tile_y, zoom)
+
+            error ->
+              error
+          end
+        end,
+        max_concurrency: 4,
+        timeout: 10_000
+      )
+      |> Enum.flat_map(fn
+        {:ok, {:ok, points}} -> points
+        {:ok, {:error, reason}} ->
+          Logger.warning("Failed to extract boundary: #{inspect(reason)}")
+          []
+        {:exit, reason} ->
+          Logger.warning("Tile extraction timed out: #{inspect(reason)}")
+          []
+      end)
+
+    if Enum.empty?(boundary_points) do
+      {:error, :no_precipitation}
+    else
+      {:ok, %{points: boundary_points, bounds: {min_lat, max_lat, min_lng, max_lng}}}
+    end
+  end
+
+  # Get list of tiles covering a bounding box
+  defp get_tiles_for_bounds(min_lat, max_lat, min_lng, max_lng, zoom) do
+    # Get tile coords for corners (note: lat/y are inverted in tile coords)
+    {min_tile_x, max_tile_y, _, _} = lat_lng_to_tile_coords(min_lat, min_lng, zoom)
+    {max_tile_x, min_tile_y, _, _} = lat_lng_to_tile_coords(max_lat, max_lng, zoom)
+
+    for x <- min_tile_x..max_tile_x,
+        y <- min_tile_y..max_tile_y,
+        do: {x, y}
+  end
+
+  # Download tile without decoding (for boundary extraction)
+  defp download_tile(url) do
+    case Req.get(url) do
+      {:ok, %{status: 200, body: image_binary}} ->
+        {:ok, image_binary}
+
+      {:ok, %{status: status}} ->
+        {:error, {:http_error, status}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

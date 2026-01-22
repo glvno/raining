@@ -19,7 +19,9 @@ defmodule Raining.Weather.ContourGenerator do
     - `user_lng`: User's longitude
     - `opts`: Options including:
       - `:threshold` - Minimum precipitation in mm (default: 0.1)
-      - `:target_percent` - Concave hull target percent (default: 0.85)
+      - `:target_percent` - Concave hull target percent (default: 0.35)
+      - `:buffer_distance` - Buffer distance in degrees for merging cells (default: 0.05, ~5.5km)
+      - `:simplify_tolerance` - Simplification tolerance in degrees (default: 0.01, ~1km)
 
   ## Returns
     - `{:ok, polygon}` - Geo.Polygon or Geo.MultiPolygon containing the user
@@ -37,7 +39,9 @@ defmodule Raining.Weather.ContourGenerator do
   """
   def generate_polygon(precipitation_data, user_lat, user_lng, opts \\ []) do
     threshold = Keyword.get(opts, :threshold, 0.1)
-    target_percent = Keyword.get(opts, :target_percent, 0.85)
+    target_percent = Keyword.get(opts, :target_percent, 0.35)
+    buffer_distance = Keyword.get(opts, :buffer_distance, 0.05)
+    simplify_tolerance = Keyword.get(opts, :simplify_tolerance, 0.01)
 
     # Filter to points with significant precipitation
     precip_points =
@@ -48,8 +52,13 @@ defmodule Raining.Weather.ContourGenerator do
       {:error, :no_precipitation}
     else
       user_point = %Point{coordinates: {user_lng, user_lat}, srid: 4326}
+      hull_opts = %{
+        target_percent: target_percent,
+        buffer_distance: buffer_distance,
+        simplify_tolerance: simplify_tolerance
+      }
 
-      case generate_concave_hull(precip_points, user_point, target_percent) do
+      case generate_concave_hull(precip_points, user_point, hull_opts) do
         {:ok, polygon} -> {:ok, polygon}
         {:error, _} = error -> error
       end
@@ -57,47 +66,81 @@ defmodule Raining.Weather.ContourGenerator do
   end
 
   # Generate a concave hull polygon from precipitation points.
-  # Uses PostGIS ST_ConcaveHull to create a tight-fitting polygon around
-  # precipitation points. This creates a more accurate boundary than convex hull.
-  defp generate_concave_hull(precip_points, user_point, target_percent) do
+  # Uses PostGIS ST_ConcaveHull with buffering and simplification to create
+  # smooth contours that outline entire weather systems.
+  defp generate_concave_hull(precip_points, user_point, opts) do
     # Build point array using ST_MakePoint
     points_sql = build_point_array_sql(precip_points)
 
     # Build user point coordinates
     %Point{coordinates: {user_lng, user_lat}} = user_point
 
-    # Create a multipoint geometry from all precipitation points
+    %{
+      target_percent: target_percent,
+      buffer_distance: buffer_distance,
+      simplify_tolerance: simplify_tolerance
+    } = opts
+
+    # Multi-stage PostGIS processing:
+    # 1. Create concave hull with lower target_percent for smoother boundaries
+    # 2. Buffer and shrink (morphological close) to merge nearby rain cells
+    # 3. Simplify edges to remove jagged boundaries
     query = """
     WITH points AS (
       SELECT ST_Collect(ARRAY[#{points_sql}]) AS geom
     ),
     hull AS (
-      SELECT ST_ConcaveHull(geom, $1) AS geom
-      FROM points
+      SELECT ST_ConcaveHull(geom, $1) AS geom FROM points
+    ),
+    buffered AS (
+      SELECT ST_Buffer(ST_Buffer(geom, $4), -$4 * 0.5) AS geom FROM hull
+    ),
+    simplified AS (
+      SELECT ST_SimplifyPreserveTopology(geom, $5) AS geom FROM buffered
     )
     SELECT
-      ST_AsEWKB(hull.geom) AS polygon,
-      ST_Contains(hull.geom, ST_SetSRID(ST_MakePoint($2, $3), 4326)) AS contains_user
-    FROM hull
+      ST_AsEWKB(simplified.geom) AS polygon,
+      ST_Contains(simplified.geom, ST_SetSRID(ST_MakePoint($2, $3), 4326)) AS contains_user
+    FROM simplified
     """
 
-    case Repo.query(query, [target_percent, user_lng, user_lat]) do
+    case Repo.query(query, [target_percent, user_lng, user_lat, buffer_distance, simplify_tolerance]) do
       {:ok, %{rows: [[polygon_wkb, true]]}} ->
         {:ok, Geo.WKB.decode!(polygon_wkb)}
 
       {:ok, %{rows: [[_polygon_wkb, false]]}} ->
-        # Try with a looser hull (lower target_percent) to see if user is on edge
-        if target_percent > 0.5 do
-          generate_concave_hull(precip_points, user_point, target_percent - 0.15)
-        else
-          {:error, :user_not_in_rain}
-        end
+        # Retry strategy: increase buffer, then lower target_percent
+        retry_with_adjusted_params(precip_points, user_point, opts)
 
       {:ok, %{rows: []}} ->
         {:error, :no_precipitation}
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  # Retry with progressively adjusted parameters to include edge users
+  defp retry_with_adjusted_params(precip_points, user_point, opts) do
+    %{target_percent: target_percent, buffer_distance: buffer_distance} = opts
+
+    # Retry sequence:
+    # 1. Increase buffer to 0.08
+    # 2. Decrease target_percent to 0.25
+    # 3. Increase buffer to 0.12
+    # 4. Give up
+    cond do
+      buffer_distance < 0.08 ->
+        generate_concave_hull(precip_points, user_point, %{opts | buffer_distance: 0.08})
+
+      target_percent > 0.25 ->
+        generate_concave_hull(precip_points, user_point, %{opts | target_percent: 0.25})
+
+      buffer_distance < 0.12 ->
+        generate_concave_hull(precip_points, user_point, %{opts | buffer_distance: 0.12})
+
+      true ->
+        {:error, :user_not_in_rain}
     end
   end
 
