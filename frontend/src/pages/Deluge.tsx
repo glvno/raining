@@ -112,7 +112,7 @@ export default function Deluge() {
         <div className="space-y-4">
           {droplets.length === 0 ? (
             <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-8 text-center">
-              <div className="text-4xl mb-4">🌊</div>
+              <div className="text-4xl mb-4"></div>
               <h3 className="text-lg font-medium text-gray-900 mb-2">No droplets yet</h3>
               <p className="text-gray-600">Be the first to post from around the world!</p>
             </div>
