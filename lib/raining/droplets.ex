@@ -321,6 +321,67 @@ defmodule Raining.Droplets do
     # Ensure polygon has SRID 4326
     polygon_with_srid = %{polygon | srid: 4326}
 
+    require Logger
+
+    # Check for overlapping zones in the cache
+    case find_overlapping_zone(polygon_with_srid) do
+      {:ok, existing_entry} ->
+        # Merge the new polygon with the existing one using ST_Union
+        merge_zone_with_existing(existing_entry, polygon_with_srid, now, expires_at)
+
+      :none ->
+        # No overlap - create a new cache entry
+        create_new_zone_entry(polygon_with_srid, {min_lat, max_lat, min_lng, max_lng}, now, expires_at)
+    end
+  end
+
+  defp find_overlapping_zone(polygon) do
+    # Find any non-expired raining zone that intersects with the new polygon
+    query =
+      from c in RainStatusCache,
+        where: c.is_raining == true and c.expires_at > ^DateTime.utc_now(),
+        where: fragment("ST_Intersects(?, ?)", c.geometry, ^polygon),
+        limit: 1
+
+    case Repo.one(query) do
+      nil -> :none
+      entry -> {:ok, entry}
+    end
+  end
+
+  defp merge_zone_with_existing(existing_entry, new_polygon, now, expires_at) do
+    require Logger
+
+    # Use ST_Union to merge the geometries, then simplify to reduce complexity
+    merge_query =
+      from c in RainStatusCache,
+        where: c.id == ^existing_entry.id,
+        select: fragment(
+          "ST_SimplifyPreserveTopology(ST_Union(?, ?), 0.01)",
+          c.geometry,
+          ^new_polygon
+        )
+
+    merged_geometry = Repo.one(merge_query)
+
+    # Ensure merged geometry has SRID 4326
+    merged_with_srid = %{merged_geometry | srid: 4326}
+
+    # Update the existing entry with the merged geometry
+    existing_entry
+    |> RainStatusCache.changeset(%{
+      geometry: merged_with_srid,
+      last_checked: now,
+      expires_at: expires_at
+    })
+    |> Repo.update()
+
+    Logger.info("Merged overlapping zone into existing: #{existing_entry.zone_id}")
+  end
+
+  defp create_new_zone_entry(polygon_with_srid, {min_lat, max_lat, min_lng, max_lng}, now, expires_at) do
+    require Logger
+
     # Generate zone_id from bounds and timestamp
     unix_timestamp = DateTime.to_unix(now)
 
@@ -343,7 +404,6 @@ defmodule Raining.Droplets do
     |> RainStatusCache.changeset(attrs)
     |> Repo.insert(on_conflict: :replace_all, conflict_target: :zone_id)
 
-    require Logger
     Logger.info("Cached radar zone: #{zone_id} (expires in 15 minutes)")
   end
 
